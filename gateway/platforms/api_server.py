@@ -640,12 +640,56 @@ def _turn_usage_fields(
     else:
         context_tokens = _as_int(getattr(compressor, "last_prompt_tokens", 0))
 
+    # Local patch (Helm, 2026-11-23): the gauge read 0/0 on any turn that had
+    # not engaged the context compressor — short turns never instantiate one,
+    # so remote gauges (the Helm context bubble) showed nothing and the PWA's
+    # postContextUsage watermark never landed. Resolution now:
+    #   window = the compressor's resolved length, else the model-metadata
+    #            lookup (``get_model_context_length``; 256K fallback at worst)
+    #            so the denominator is always real;
+    #   tokens = the anchor, else the compressor's last prompt size, else the
+    #            last model call's real prompt+completion tokens (stashed every
+    #            turn by ``agent.turn_usage.record_response_usage`` as
+    #            ``agent._last_turn_usage``) — an honest approximation of the
+    #            context now in the window.
+    context_window = _as_int(getattr(compressor, "context_length", 0))
+    window_source = "compressor"
+    if context_window <= 0:
+        try:
+            from agent.model_metadata import get_model_context_length
+
+            resolved = _as_int(get_model_context_length(
+                str(getattr(agent, "model", "") or ""),
+                provider=str(getattr(agent, "provider", "") or ""),
+            ))
+            if resolved > 0:
+                context_window = resolved
+                window_source = "model_metadata"
+        except Exception:
+            pass
+    tokens_source = "anchor" if anchored is not None else (
+        "compressor" if context_tokens > 0 else "none")
+    if context_tokens <= 0:
+        last_usage = getattr(agent, "_last_turn_usage", None)
+        if isinstance(last_usage, dict):
+            estimated = _as_int(last_usage.get("prompt_tokens")) + _as_int(
+                last_usage.get("completion_tokens"))
+            if estimated > 0:
+                context_tokens = estimated
+                tokens_source = "last_call_usage"
+    logger.info(
+        "Context gauge: model=%s provider=%s compressor=%s tokens=%d window=%d (tokens<%s> window<%s>)",
+        getattr(agent, "model", "?"), getattr(agent, "provider", "?"),
+        "yes" if compressor is not None else "no",
+        context_tokens, context_window, tokens_source, window_source,
+    )
+
     return {
         "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
         "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
         "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
         "context_tokens": context_tokens,
-        "context_window": _as_int(getattr(compressor, "context_length", 0)),
+        "context_window": context_window,
     }
 
 
