@@ -79,16 +79,19 @@ class TestTurnUsageFields:
         )
         assert _turn_usage_fields(agent)["context_tokens"] == 0
 
-    def test_missing_compressor_is_zeroed(self):
+    def test_missing_compressor_resolves_window_from_metadata(self):
+        # a77fef1b9b2: the window denominator is always real — compressor
+        # context_length, else model metadata (256K fallback). Usage counters
+        # stay 0 without any usage signal.
         assert _turn_usage_fields(types.SimpleNamespace()) == {
             "input_tokens": 0,
             "output_tokens": 0,
             "total_tokens": 0,
             "context_tokens": 0,
-            "context_window": 0,
+            "context_window": 256000,
         }
 
-    def test_non_numeric_attributes_are_zeroed(self):
+    def test_non_numeric_context_length_falls_back_to_metadata(self):
         agent = types.SimpleNamespace(
             session_prompt_tokens=None,
             session_completion_tokens=None,
@@ -102,5 +105,5 @@ class TestTurnUsageFields:
             "output_tokens": 0,
             "total_tokens": 0,
             "context_tokens": 0,
-            "context_window": 0,
+            "context_window": 256000,
         }

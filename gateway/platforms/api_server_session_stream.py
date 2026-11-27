@@ -148,9 +148,9 @@ _RUNTIME_IDENTITY_FIELDS = (
 
 
 def resolved_execution_identity(
-    runtime_request: Optional[Dict[str, Any]],
+    runtime_request: Optional[dict[str, Any]],
     lock_active: Any = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Project the RESOLVED execution request onto a stable comparison shape.
 
     Only the request-defining fields are kept: adding a new field to the
@@ -158,7 +158,7 @@ def resolved_execution_identity(
     per-request bookkeeping leaks into the identity.
     """
     runtime_request = runtime_request if isinstance(runtime_request, Mapping) else {}
-    identity: Dict[str, Any] = {
+    identity: dict[str, Any] = {
         field: runtime_request.get(field) for field in _RUNTIME_IDENTITY_FIELDS
     }
     identity["lock_active"] = bool(lock_active)
@@ -171,9 +171,9 @@ def session_request_fingerprint(
     system_prompt: Optional[str],
     model: Optional[str] = None,
     provider: Optional[str] = None,
-    model_options: Optional[Dict[str, Any]] = None,
+    model_options: Optional[dict[str, Any]] = None,
     *,
-    runtime_request: Optional[Dict[str, Any]] = None,
+    runtime_request: Optional[dict[str, Any]] = None,
     lock_active: Any = None,
 ) -> str:
     """Fingerprint of the canonical execution request for an idempotency key.
@@ -214,7 +214,7 @@ def session_request_fingerprint(
     return f"fp-{sha256(seed.encode('utf-8')).hexdigest()}"
 
 
-def replayed_session_run_payload(run_id: str, status: Dict[str, Any]) -> Dict[str, Any]:
+def replayed_session_run_payload(run_id: str, status: dict[str, Any]) -> dict[str, Any]:
     """202 replay BODY for a session-stream retry that already landed.
 
     The run already executed (or is executing) under this key: point the
@@ -236,7 +236,7 @@ async def replay_or_reserve_header_run(
     run_key: str,
     fingerprint: str,
     run_id: str,
-    initial_status: Dict[str, Any],
+    initial_status: dict[str, Any],
 ) -> Optional["web.Response"]:
     """Idempotency receipt for an explicit-key session-stream run.
 
@@ -324,18 +324,16 @@ async def durable_session_run_claim_holds(
                 that was admitted.
     """
     try:
-        db = await adapter._ensure_session_db_async()
+        db = await adapter._ensure_store_async()
         if db is None:
             return None
-        row = await asyncio.to_thread(db.get_session, session_id)
+        current = await asyncio.to_thread(db.sessions.get_session_active_run, session_id)
     except Exception:
         return None
-    if not isinstance(row, Mapping):
-        return None
-    return str(row.get("active_run_id") or "") == run_id
+    return str(current or "") == run_id
 
 
-def run_already_active_error(run_id: str) -> Dict[str, Any]:
+def run_already_active_error(run_id: str) -> dict[str, Any]:
     """Deterministic conflict envelope for a duplicate session-stream start."""
     return {
         "error": {
@@ -398,12 +396,12 @@ async def claim_session_run_or_conflict(
 async def adapter_claim_session_active_run_async(
     adapter: Any, session_id: str, run_id: str, run_key: str, status: str
 ) -> Optional[str]:
-    """Off-loop claim of the session's active-run slot (see SessionDB)."""
-    db = await adapter._ensure_session_db_async()
+    """Off-loop claim of the session's active-run slot (see the sessions repository)."""
+    db = await adapter._ensure_store_async()
     if db is None:
         return None
     return await asyncio.to_thread(
-        db.claim_session_active_run, session_id, run_id, run_key, status
+        db.sessions.claim_session_active_run, session_id, run_id, run_key, status
     )
 
 
@@ -411,11 +409,11 @@ async def adapter_set_session_active_run_status_async(
     adapter: Any, session_id: str, run_id: str, status: str
 ) -> bool:
     """Off-loop coarse-status update, guarded by run id."""
-    db = await adapter._ensure_session_db_async()
+    db = await adapter._ensure_store_async()
     if db is None:
         return False
     return await asyncio.to_thread(
-        db.set_session_active_run_status, session_id, run_id, status
+        db.sessions.set_session_active_run_status, session_id, run_id, status
     )
 
 
@@ -423,11 +421,11 @@ async def adapter_clear_session_active_run_async(
     adapter: Any, session_id: str, expected_run_id: Optional[str] = None
 ) -> bool:
     """Off-loop clear of the session's active-run slot on terminal."""
-    db = await adapter._ensure_session_db_async()
+    db = await adapter._ensure_store_async()
     if db is None:
         return False
     return await asyncio.to_thread(
-        db.clear_session_active_run, session_id, expected_run_id
+        db.sessions.clear_session_active_run, session_id, expected_run_id
     )
 
 
@@ -448,11 +446,11 @@ def adapter_session_run_is_live(adapter: Any, run_id: str) -> bool:
 async def admit_session_stream_run(
     adapter: Any,
     request: "web.Request",
-    ctx: Dict[str, Any],
+    ctx: dict[str, Any],
     session_id: str,
     user_message: Any,
     run_id: str,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[dict[str, Any]]:
     """Idempotency receipt + durable claim for a session-stream run — the whole
     admission gate in one call (single call site: ``_handle_session_chat_stream``).
 
