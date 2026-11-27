@@ -1173,12 +1173,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     _sid = (ctx.session_id or getattr(agent, 'session_id', None))
                     _sdb = getattr(agent, '_session_db', None)
                     if (_ctx_t or _ctx_w) and _sid and _sdb is not None:
-                        _sdb._execute_write(
-                            lambda conn: conn.execute(
-                                'UPDATE sessions SET context_tokens = ?, context_window = ?'
-                                ' WHERE id = ?',
-                                (max(0, _ctx_t), max(0, _ctx_w), _sid)),
-                            patience_s=0.5)
+                        # 0.23.4 persistence re-platform: the handle is the storage
+                        # facade — the write rides the sessions repository.
+                        _sdb.sessions.record_context_usage(_sid, max(0, _ctx_t), max(0, _ctx_w))
                 except Exception:
                     pass
                 _settle_api_runtime_lock(agent, result, captured)
