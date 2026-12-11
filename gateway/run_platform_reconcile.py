@@ -682,6 +682,14 @@ class GatewayPlatformReconcileMixin:
         before = {}
         for key, value in current.items():
             if not is_launch_only_env_key(key) and os.environ.get(key) != value:
+                # Local patch (Helm, 2026-12-11): an EMPTY .env placeholder must not blank a
+                # vault-applied secret. The per-profile Bitwarden apply (TELEGRAM_BOT_TOKEN and
+                # friends) lands in os.environ at process start; this refresh would overwrite it
+                # with the placeholder's empty value, and the platform reconcile's rebuild then
+                # fails with "No bot token configured". Skip only this case — every other value
+                # still flows from .env as upstream intends.
+                if value == "" and (os.environ.get(key) or "").strip():
+                    continue
                 before.setdefault(key, os.environ.get(key))
                 os.environ[key] = value
         for key, value in (previous or {}).items():
