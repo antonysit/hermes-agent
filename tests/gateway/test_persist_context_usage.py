@@ -19,11 +19,30 @@ import pytest
 from gateway.platforms.api_server import APIServerAdapter
 
 
-class _FakeDB:
-    """Minimal SessionDB stand-in: applies the write fn to a real sqlite conn."""
+class _FakeSessions:
+    """Minimal sessions-repository stand-in: the real UPDATE against the conn."""
 
     def __init__(self, conn):
         self._conn = conn
+        self.writes = 0
+
+    def record_context_usage(self, session_id, context_tokens, context_window):
+        self.writes += 1
+        self._conn.execute(
+            "UPDATE sessions SET context_tokens = ?, context_window = ? WHERE id = ?",
+            (context_tokens, context_window, session_id),
+        )
+        self._conn.commit()
+
+
+class _FakeDB:
+    """Minimal store stand-in (1.0.1 contract: ``_ensure_store`` reads
+    ``self._session_db`` when no runtime is attached; ``.sessions`` carries
+    the repository method)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.sessions = _FakeSessions(conn)
         self.writes = 0
 
     def _execute_write(self, fn, patience_s=None):
@@ -32,9 +51,11 @@ class _FakeDB:
 
 
 def _adapter(db):
-    """An object carrying the real method, with only _ensure_session_db faked."""
+    """An object carrying the real method, with the store resolution faked
+    (a SimpleNamespace cannot resolve the class's ``_ensure_store`` method,
+    so the fake provides its own returning the store)."""
     fake = types.SimpleNamespace()
-    fake._ensure_session_db = lambda: db
+    fake._ensure_store = lambda: db
     return fake
 
 
@@ -61,7 +82,7 @@ def test_writes_both_columns():
         _adapter(db), "sess-1", {"context_tokens": 12233, "context_window": 131072}
     )
     assert _row(conn) == (12233, 131072)
-    assert db.writes == 1
+    assert db.sessions.writes == 1
 
 
 def test_uses_effective_rotated_session_id():
@@ -90,7 +111,7 @@ def test_unknown_sentinel_does_not_overwrite():
         _adapter(db), "sess-1", {"context_tokens": 0, "context_window": 0}
     )
     assert _row(conn) == (900, 1000)
-    assert db.writes == 0
+    assert db.sessions.writes == 0
 
 
 @pytest.mark.parametrize(
@@ -114,7 +135,7 @@ def test_missing_session_id_is_swallowed():
     APIServerAdapter._persist_context_usage(
         _adapter(db), None, {"context_tokens": 10, "context_window": 20}
     )
-    assert db.writes == 0
+    assert db.sessions.writes == 0
 
 
 def test_db_unavailable_is_swallowed():
