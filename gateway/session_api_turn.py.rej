@@ -1,0 +1,9 @@
+diff a/gateway/session_api_turn.py b/gateway/session_api_turn.py	(rejected hunks)
+@@ -5,6 +5,7 @@ from contextlib import contextmanager
+ from functools import partial
+ import hmac
+ import json
++import os
+ import re
+ import uuid
+ 

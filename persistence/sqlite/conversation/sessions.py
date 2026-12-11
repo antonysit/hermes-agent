@@ -722,6 +722,98 @@ class SQLiteSessionRepository:
             row = get_session(holder, session_id)
         return session_record(row) if row else None
 
+    # -- Helm local patch: durable active-run slot (PR #96507) + context gauge -------------
+    # Columns live on the sessions row via persistence/sqlite/_schema_ddl.py (reconciled
+    # automatically into existing state.db files). Upstream has no equivalent surface, so
+    # these repository methods are the portable home for the session-stream adapters.
+
+    def get_session_active_run(self, session_id: SessionId) -> Optional[str]:
+        """The row's ``active_run_id`` — None when the row is missing or no run holds the slot."""
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            row = get_session(holder, session_id)
+        return (row or {}).get("active_run_id") or None
+
+    def claim_session_active_run(
+        self, session_id: SessionId, run_id: str, run_key: Optional[str] = None, status: str = "queued"
+    ) -> Optional[str]:
+        """Atomically claim the session's active-run slot for ``run_id``.
+
+        Returns the existing ``active_run_id`` when another run already holds the
+        slot, or None when this run claimed it. The conditional write runs under
+        ``_execute_write`` (BEGIN IMMEDIATE), so two concurrent session-stream
+        requests serialize here and exactly one wins — the loser surfaces a
+        deterministic ``run_already_active`` conflict instead of a second run.
+        ``active_run_key`` is the immutable request fingerprint of the winner.
+        """
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT active_run_id FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            current = existing[0]
+            if current:
+                return current
+            conn.execute(
+                "UPDATE sessions SET active_run_id = ?, active_run_key = ?, "
+                "active_run_status = ? WHERE id = ?",
+                (run_id, run_key, status, session_id),
+            )
+            return None
+        return self._store.holder()._execute_write(_do)
+
+    def set_session_active_run_status(self, session_id: SessionId, run_id: str, status: str) -> bool:
+        """Update the active run's coarse status, guarded by ``run_id`` so a late write from a
+        superseded run never overwrites a newer run's status."""
+        return self._store.holder()._write_rowcount(
+            "UPDATE sessions SET active_run_status = ? WHERE id = ? AND active_run_id = ?",
+            (status, session_id, run_id),
+        ) > 0
+
+    def clear_session_active_run(
+        self, session_id: SessionId, expected_run_id: Optional[str] = None
+    ) -> bool:
+        """Clear the session's active-run slot on terminal. With ``expected_run_id`` the clear
+        is conditional, so a finished run never clobbers a newer run's claim."""
+        if expected_run_id is None:
+            return self._store.holder()._write_rowcount(
+                "UPDATE sessions SET active_run_id = NULL, active_run_key = NULL, "
+                "active_run_status = NULL WHERE id = ?",
+                (session_id,),
+            ) > 0
+        return self._store.holder()._write_rowcount(
+            "UPDATE sessions SET active_run_id = NULL, active_run_key = NULL, "
+            "active_run_status = NULL WHERE id = ? AND active_run_id = ?",
+            (session_id, expected_run_id),
+        ) > 0
+
+    def record_context_usage(self, session_id: SessionId, context_tokens: int, context_window: int) -> None:
+        """Helm context gauge: persist this turn's occupancy onto the session row (best-effort;
+        a failed write must never affect the turn, and lock contention gets a short patience)."""
+        self._store.holder()._write_sql(
+            "UPDATE sessions SET context_tokens = ?, context_window = ? WHERE id = ?",
+            (context_tokens, context_window, session_id),
+            patience_s=0.5,
+        )
+
+    def helm_row_columns(self, session_id: SessionId) -> dict[str, Any]:
+        """Helm local patch columns for the client session payload: the durable active-run slot
+        (``active_run_id``/``active_run_key``/``active_run_status``) plus the context gauge
+        (``context_tokens``/``context_window``). Empty dict when the row is missing."""
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            row = get_session(holder, session_id)
+        if not row:
+            return {}
+        return {
+            key: row.get(key)
+            for key in (
+                "active_run_id", "active_run_key", "active_run_status",
+                "context_tokens", "context_window",
+            )
+        }
+
     def owns_session(self, session_id: SessionId) -> bool:
         holder = self._store.holder()
         owner = _own_profile_name(holder)

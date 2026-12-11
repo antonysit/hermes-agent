@@ -1217,6 +1217,39 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
                 captured['usage'] = {'input_tokens': incoming, 'output_tokens': outgoing,
                                      'total_tokens': incoming + outgoing}
+                # Local patch (Helm, 2026-11-23): ride the context gauge on the
+                # same usage block the Helm bubble reads (run.completed usage).
+                # The gauge computation lives in api_server._turn_usage_fields
+                # (reworked same day to resolve window+tokens without the
+                # compressor — see commit a77fef1b9b2); copy ONLY the context
+                # keys so this lane's per-turn token deltas stay authoritative.
+                # Before this, session-runtime turns reported token totals
+                # only, so the PWA's postContextUsage watermark never landed
+                # and the context bubble never rendered.
+                try:
+                    from gateway.platforms.api_server import _turn_usage_fields
+                    gauge = _turn_usage_fields(
+                        agent,
+                        messages=result.get('messages') if isinstance(result, dict) else None)
+                    for _gauge_key in ('context_tokens', 'context_window'):
+                        if gauge.get(_gauge_key):
+                            captured['usage'][_gauge_key] = gauge[_gauge_key]
+                    # Persist the same numbers onto the session row: pm-api's
+                    # watch loop reads sessions.context_tokens/context_window
+                    # so any device can show the gauge even without a live
+                    # SSE client (scheduler nudges, agent self-work, MailGate
+                    # turns). Mirrors api_server._persist_context_usage;
+                    # 0/0 = unknown, never overwrites good values.
+                    _ctx_t = int(captured['usage'].get('context_tokens') or 0)
+                    _ctx_w = int(captured['usage'].get('context_window') or 0)
+                    _sid = (ctx.session_id or getattr(agent, 'session_id', None))
+                    _sdb = getattr(agent, '_session_db', None)
+                    if (_ctx_t or _ctx_w) and _sid and _sdb is not None:
+                        # 0.23.4 persistence re-platform: the handle is the storage
+                        # facade — the write rides the sessions repository.
+                        _sdb.sessions.record_context_usage(_sid, max(0, _ctx_t), max(0, _ctx_w))
+                except Exception:
+                    pass
                 _settle_api_runtime_lock(agent, result, captured)
             return result
         finally:

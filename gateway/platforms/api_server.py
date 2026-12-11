@@ -28,6 +28,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # _resolve_request_profile result for a /p/<profile>/ prefix this gateway does not serve (-> 404);
 # distinct from None (no prefix / multiplexing off -> default profile).
+
+# Session-stream run lifecycle helpers (detach/drain + durable active-run
+# control) extracted out of this godfile — see gateway/platforms/api_server_session_stream.py.
+from gateway.platforms.api_server_session_stream import (
+    admit_session_stream_run,
+)
+from gateway.platforms import api_server_session_stream as _session_stream
+
 _PROFILE_REJECTED = object()
 
 
@@ -78,7 +86,14 @@ _CAPABILITY_ENDPOINTS = (
     ("session_fork", ("POST", "/api/sessions/{session_id}/fork")),
     ("session_chat", ("POST", "/api/sessions/{session_id}/chat")),
     ("session_chat_stream", ("POST", "/api/sessions/{session_id}/chat/stream")),
-    ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")))
+    ("session_model_lock", ("POST", "/api/sessions/{session_id}/model")),
+    ("session_stop", ("POST", "/api/sessions/{session_id}/stop")),
+    ("browser_control_register", ("POST", "/v1/browser-control/register")),
+    ("browser_control_ws", ("GET", "/v1/browser-control/ws")),
+    ("artifact_upload", ("POST", "/v1/artifacts/upload")),
+    ("artifact_download", ("GET", "/v1/artifacts/download/{artifact_id}")))
+_BROWSER_CONTROL_WS_PROTOCOL = "hermes-browser-control-v1"
+_BROWSER_CONTROL_TICKET_PROTOCOL_PREFIX = "hermes-browser-control-ticket."
 
 
 def _approval_event_choices(*, smart_denied: bool, allow_session: bool, allow_permanent: bool) -> list[str]:
@@ -566,6 +581,115 @@ def _clear_turn_process_ownership(agent: Any) -> None:
     agent._gateway_turn_process_epoch = None
 
 
+def _turn_usage_fields(
+    agent: Any, messages: Optional[list[dict[str, Any]]] = None
+) -> dict[str, int]:
+    """The ``usage`` block of a finished turn: what it cost, how full it is.
+
+    ``input_tokens``/``output_tokens``/``total_tokens`` are cumulative over
+    every API call the turn made, so they answer "what did this turn cost",
+    not "how full is the context" — a long tool-using turn reports several
+    times the window. Remote clients that draw the same gauge as ``/context``
+    and the TUI status bar need two more numbers, the ones those read:
+
+    * ``context_tokens`` — the usage-anchored context size
+      (``anchored_context_tokens``): the last provider response's exact
+      ``prompt_tokens + completion_tokens`` plus a delta estimate of only
+      the messages appended since. This is the same figure
+      ``agent/context_breakdown.py`` now prefers for ``/context`` and the
+      status bar, so a remote gauge reads what a local user sees. Callers
+      pass the finished turn's live ``result["messages"]`` list — the
+      anchor validates against message identity, so a copy would not do.
+      When the anchor is missing or stale (usage-less providers, a
+      compression that just reset it), the figure falls back to the
+      compressor's ``last_prompt_tokens`` — the prompt size of the most
+      recent model call, which compression parks at 0 (or the Codex
+      runtime's ``-1`` sentinel); both clamp to 0 here, exactly as the
+      status bar shows them.
+    * ``context_window`` — the compressor's resolved ``context_length``, the
+      denominator that same code divides by. ``/api/model/info`` cannot
+      stand in for it: that route lives on the dashboard server, not here.
+
+    The two context fields are 0 when the agent exposes no compressor and no
+    valid anchor, so a client can tell "unknown" from a genuinely empty
+    context.
+    """
+    compressor = getattr(agent, "context_compressor", None)
+
+    def _as_int(value: Any) -> int:
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+
+    anchored: Optional[int] = None
+    try:
+        from agent.usage_anchor import anchored_context_tokens
+
+        anchored = anchored_context_tokens(
+            messages if isinstance(messages, list) else [],
+            getattr(agent, "_usage_anchor", None),
+        )
+    except Exception:
+        anchored = None
+    if anchored is not None:
+        context_tokens = _as_int(anchored)
+    else:
+        context_tokens = _as_int(getattr(compressor, "last_prompt_tokens", 0))
+
+    # Local patch (Helm, 2026-11-23): the gauge read 0/0 on any turn that had
+    # not engaged the context compressor — short turns never instantiate one,
+    # so remote gauges (the Helm context bubble) showed nothing and the PWA's
+    # postContextUsage watermark never landed. Resolution now:
+    #   window = the compressor's resolved length, else the model-metadata
+    #            lookup (``get_model_context_length``; 256K fallback at worst)
+    #            so the denominator is always real;
+    #   tokens = the anchor, else the compressor's last prompt size, else the
+    #            last model call's real prompt+completion tokens (stashed every
+    #            turn by ``agent.turn_usage.record_response_usage`` as
+    #            ``agent._last_turn_usage``) — an honest approximation of the
+    #            context now in the window.
+    context_window = _as_int(getattr(compressor, "context_length", 0))
+    window_source = "compressor"
+    if context_window <= 0:
+        try:
+            from agent.model_metadata import get_model_context_length
+
+            resolved = _as_int(get_model_context_length(
+                str(getattr(agent, "model", "") or ""),
+                provider=str(getattr(agent, "provider", "") or ""),
+            ))
+            if resolved > 0:
+                context_window = resolved
+                window_source = "model_metadata"
+        except Exception:
+            pass
+    tokens_source = "anchor" if anchored is not None else (
+        "compressor" if context_tokens > 0 else "none")
+    if context_tokens <= 0:
+        last_usage = getattr(agent, "_last_turn_usage", None)
+        if isinstance(last_usage, dict):
+            estimated = _as_int(last_usage.get("prompt_tokens")) + _as_int(
+                last_usage.get("completion_tokens"))
+            if estimated > 0:
+                context_tokens = estimated
+                tokens_source = "last_call_usage"
+    logger.info(
+        "Context gauge: model=%s provider=%s compressor=%s tokens=%d window=%d (tokens<%s> window<%s>)",
+        getattr(agent, "model", "?"), getattr(agent, "provider", "?"),
+        "yes" if compressor is not None else "no",
+        context_tokens, context_window, tokens_source, window_source,
+    )
+
+    return {
+        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+        "context_tokens": context_tokens,
+        "context_window": context_window,
+    }
+
+
 def _session_chat_user_message(body: dict[str, Any], *, param: str = "message") -> tuple[Any, Optional[web.Response]]:
     """Parse and normalize session chat ``message`` / ``input`` like chat completions."""
     user_message = body.get("message") or body.get("input")
@@ -626,8 +750,8 @@ def check_api_server_requirements() -> bool:
 
 
 _CORS_HEADERS = {
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id"}
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS, PATCH",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Idempotency-Key, X-Hermes-Session-Id, X-Hermes-Session-Key"}
 _SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
@@ -1047,6 +1171,13 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     # Admission-gated OpenAI-compatible entry points (bodies live in the mixin).
     _handle_chat_completions = _admit_api_agent_request(OpenAICompatRoutesMixin._handle_chat_completions)
     _handle_responses = _admit_api_agent_request(OpenAICompatRoutesMixin._handle_responses)
+
+    # Run-control state (values are initialized at runtime by
+    # ``_api_runs._initialize_run_state`` in ``__init__``; declared here so
+    # this module's handlers type-check — see api_server_runs.py).
+    _run_statuses: dict[str, dict[str, Any]]
+    _active_run_agents: dict[str, Any]
+    _stopping_run_ids: "set[str]"
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.API_SERVER)
@@ -1564,6 +1695,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/chat", self._handle_session_chat),
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
+            ("POST", "/api/sessions/{session_id}/stop", self._handle_session_stop),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
             ("POST", "/v1/responses", self._handle_responses),
             ("GET", "/v1/responses/{response_id}", self._handle_get_response),
@@ -1756,6 +1888,36 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             logger.debug("Session store unavailable for API server: %s", e, exc_info=True)
             return None
 
+    def _persist_context_usage(self, session_id: Optional[str], usage: Any) -> None:
+        """Best-effort: record this turn's context occupancy on the session row.
+
+        The SSE ``run.completed`` event is the only other carrier of
+        ``context_tokens``/``context_window``, and a client that disconnects
+        (leaves the task window, phone backgrounds) never sees it — the turn
+        still finishes server-side, but the numbers are lost with the stream.
+        Persisting them onto the session row lets any later reader recover the
+        value without a live client.  Never raises: a failed write must not
+        affect the turn.
+        """
+        if not session_id or not isinstance(usage, dict):
+            return
+        try:
+            ctx_tokens = max(0, int(usage.get("context_tokens") or 0))
+            ctx_window = max(0, int(usage.get("context_window") or 0))
+        except (TypeError, ValueError):
+            return
+        if not (ctx_tokens or ctx_window):
+            return  # 0/0 = unknown (compressor sentinel) — never overwrite good values
+        try:
+            store = self._ensure_store()
+            if store is None:
+                return
+            # Gauge data is cosmetic: never let lock contention stall the
+            # end of a turn (the repository write carries a short patience).
+            store.sessions.record_context_usage(session_id, ctx_tokens, ctx_window)
+        except Exception as exc:
+            logger.debug("Context usage persist failed for %s: %s", session_id, exc)
+
     def _store_beside(self, db):
         """The storage interface handle for ``db``, a store ``_ensure_store*`` answered (without a runtime, the
         cached handle itself); None without one."""
@@ -1808,6 +1970,33 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _clean_runtime_id(value: Any, *, max_len: int = 200) -> str:
         text = "" if value is None else str(value).strip()
         return "" if len(text) > max_len or re.search(r"[\r\n\x00]", text) else text
+
+    @staticmethod
+    def _provider_lock_match(expected: str, actual: str) -> bool:
+        """Whether a confirmed lock's expected provider matches the runtime's.
+
+        Named ``providers:`` / ``custom_providers:`` entries resolve to the
+        billing class ``custom`` at runtime (and ``custom:<name>`` once the
+        upstream naming-preservation fix lands), while the lock stores the
+        config entry name (e.g. ``z-ai-code``). Without normalization every
+        confirmed lock on a custom provider false-positives after a successful
+        turn ("confirmed model lock runtime mismatch"). Accept the runtime's
+        class/slug forms when the expected name is itself a custom provider;
+        keep the strict comparison for non-custom providers.
+        """
+        e = expected.strip().lower()
+        a = actual.strip().lower()
+        if a == e:
+            return True
+        if a == f"custom:{e}":
+            return True
+        if a == "custom":
+            try:
+                from hermes_cli.runtime_provider import _get_named_custom_provider
+                return _get_named_custom_provider(e) is not None
+            except Exception:
+                return False
+        return False
 
     @classmethod
     def _split_provider_prefixed_model(cls, model: str) -> tuple[str, str]:
@@ -2434,11 +2623,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _session_response(session: dict[str, Any]) -> dict[str, Any]:
         """Return a stable, client-safe session representation."""
         safe_keys = (
-            "id", "source", "user_id", "model", "title", "started_at", "ended_at", "end_reason",
-            "message_count", "tool_call_count", "input_tokens", "output_tokens",
-            "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
-            "actual_cost_usd", "api_call_count", "parent_session_id", "last_active", "preview",
-            "_lineage_root_id", "pinned", "archived", "hidden")
+            "id", "source", "user_id", "model", "title", "started_at", "ended_at",
+            "end_reason", "message_count", "tool_call_count", "input_tokens",
+            "output_tokens", "cache_read_tokens", "cache_write_tokens",
+            "reasoning_tokens", "estimated_cost_usd", "actual_cost_usd",
+            "api_call_count", "parent_session_id", "last_active", "preview",
+            "_lineage_root_id", "pinned", "archived", "hidden",
+            "active_run_id", "active_run_status",
+        )
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # SQLite stores the flags as 0/1.
         payload.update(
@@ -2623,7 +2815,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session, err = await self._get_existing_session_or_404(request.match_info["session_id"])
         if err:
             return err
-        return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+        payload_session = self._session_response(session)
+        # Helm local patch: the durable active-run slot + context gauge live outside the
+        # SessionRecord surface; merge them so a detached client can rediscover a live run
+        # (and the gauge survives a dropped stream). Best-effort — never fails the GET.
+        try:
+            store = self._store_beside(await self._ensure_store_async())
+            if store is not None:
+                payload_session.update({
+                    key: value for key, value in
+                    store.sessions.helm_row_columns(str(session.get("id"))).items()
+                    if value is not None
+                })
+        except Exception as exc:
+            logger.debug("Helm row columns unavailable for %s: %s", session.get("id"), exc)
+        return web.json_response({"object": "hermes.session", "session": payload_session})
 
     @_require_auth
     async def _handle_patch_session(self, request: web.Request) -> web.Response:
@@ -3042,6 +3248,30 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
              "runtime": self._effective_turn_runtime(ctx["runtime_request"], result, usage)},
             headers=headers)
 
+    # Session-stream run admission/status helpers: bodies live in
+    # api_server_session_stream.py (godfile gate — epic #78647, precedent
+    # #83546). One-line delegates keep the adapter duck-type intact for tests.
+    async def _claim_session_active_run_async(
+        self, session_id: str, run_id: str, run_key: str, status: str
+    ) -> Optional[str]:
+        return await _session_stream.adapter_claim_session_active_run_async(
+            self, session_id, run_id, run_key, status)
+
+    async def _set_session_active_run_status_async(
+        self, session_id: str, run_id: str, status: str
+    ) -> bool:
+        return await _session_stream.adapter_set_session_active_run_status_async(
+            self, session_id, run_id, status)
+
+    async def _clear_session_active_run_async(
+        self, session_id: str, expected_run_id: Optional[str] = None
+    ) -> bool:
+        return await _session_stream.adapter_clear_session_active_run_async(
+            self, session_id, expected_run_id=expected_run_id)
+
+    def _session_run_is_live(self, run_id: str) -> bool:
+        return _session_stream.adapter_session_run_is_live(self, run_id)
+
     @_admit_api_agent_request
     async def _handle_session_chat_stream(self, request: web.Request) -> web.StreamResponse:
         """POST /api/sessions/{session_id}/chat/stream — SSE wrapper over _run_agent."""
@@ -3069,7 +3299,26 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         # See #93689.
         self._run_owners[run_id] = self._run_idempotency_scope(request)
         self._set_run_status(
-            run_id, "queued", session_id=session_id, model=ctx["body"].get("model", self._model_name))
+            run_id,
+            "queued",
+            session_id=session_id,
+            model=ctx["body"].get("model", self._model_name),
+        )
+        # Durable admission gate (PR #96507 P1): receipt replay/conflict for
+        # explicit Idempotency-Key retries, plus the durable active-run claim —
+        # whole flow in api_server_session_stream.admit_session_stream_run.
+        admission = await admit_session_stream_run(
+            self, request, ctx, session_id, user_message, run_id
+        )
+        if admission is not None:
+            return web.json_response(
+                admission["payload"], status=409 if admission["conflict"] else 202)
+        # Single sequence owner: every event (lifecycle AND callbacks) goes
+        # through the _SessionEventQueue sequencer. The rebase briefly left a
+        # second local counter here, which emitted 1,2,1,3,... — clients that
+        # order/dedupe by seq broke (review: "two seq counters now coexist").
+        async def _emit(name: str, payload: dict[str, Any]) -> None:
+            await queue.put(events.payload(name, payload))
 
         def _delta(delta: str) -> None:
             if delta:
@@ -3097,11 +3346,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         async def _run_and_signal() -> None:
             try:
-                await queue.put(_event_payload("run.started", {
+                await _emit("run.started", {
                     "user_message": {"role": "user", "content": user_message},
-                    "runtime": runtime_meta}))
+                    "runtime": runtime_meta})
                 self._set_run_status(run_id, "running", last_event="run.started")
-                await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
+                await self._set_session_active_run_status_async(session_id, run_id, "running")
+                await _emit("message.started", {"message": {"id": message_id, "role": "assistant"}})
                 history = await self._conversation_history_for_session(session_id)
                 result, usage = await self._run_agent(
                     conversation_history=history, stream_delta_callback=_delta,
@@ -3117,12 +3367,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 # Terminal status and flags come from the result (interrupted -> cancelled,
                 # unfinished -> failed); a late steer rides along as ``pending_steer`` for replay.
                 status, fields = _api_runs.terminal_run_status(result if is_dict else {})
-                await queue.put(_event_payload("assistant.completed", {
+                await _emit("assistant.completed", {
                     "session_id": effective_session_id, "message_id": message_id,
-                    "content": final_response, **fields, "runtime": effective_runtime}))
-                await queue.put(_event_payload(f"run.{status}", {
+                    "content": final_response, **fields, "runtime": effective_runtime})
+                await _emit(f"run.{status}", {
                     "session_id": effective_session_id, "message_id": message_id, **fields,
-                    "messages": turn_messages, "usage": usage, "runtime": effective_runtime}))
+                    "messages": turn_messages, "usage": usage, "runtime": effective_runtime})
                 self._set_run_status(
                     run_id, status, session_id=effective_session_id,
                     # The reply text, so a caller whose stream died can still read it from
@@ -3136,11 +3386,19 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 logger.exception("[api_server] session chat stream failed")
                 self._set_run_status(
                     run_id, "failed", error=_redact_api_error_text(exc), last_event="run.failed")
-                await queue.put(_event_payload("error", {"message": _redact_api_error_text(exc)}))
+                await _emit("error", {"message": _redact_api_error_text(exc)})
             finally:
                 self._active_run_agents.pop(run_id, None)
                 self._run_approval_sessions.pop(run_id, None)
                 self._release_run_owner_if_forgotten(run_id)
+                # The run reached a terminal state (completed/failed/cancelled)
+                # — release the session's durable active-run slot so a later
+                # request can start fresh. Guarded by run id so a superseding
+                # run that already claimed the slot is never clobbered.
+                with suppress(Exception):
+                    await self._clear_session_active_run_async(
+                        session_id, expected_run_id=run_id
+                    )
                 await events.flush()
                 await queue.put(_event_payload("done", {}))
                 await queue.put(None)
@@ -3161,10 +3419,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 name, payload = item
                 await response.write(_sse_frame(payload, event=name, ensure_ascii=False))
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-            await self._drain_session_stream_task_on_disconnect(
-                run_id, task, interrupt_message="SSE client disconnected", shield_wait=False)
-            logger.info("Session SSE client disconnected; interrupted live run %s", run_id)
+            # A dropped SSE connection is only a dead transport, not a stop
+            # signal: the session endpoint always persists to state.db, so
+            # leave the agent running server-side and drain the now-unread
+            # queue (ref issue #15026 — for persisted turns, SSE is only a
+            # transport and disconnect must not cancel execution). The Stop
+            # button interrupts explicitly via POST /v1/runs/{run_id}/stop.
+            await self._detach_session_stream_task_on_disconnect(run_id, queue)
+            logger.info(
+                "Session SSE client disconnected; detached live run %s "
+                "(stop via /v1/runs/%s/stop)",
+                run_id,
+                run_id,
+            )
         except asyncio.CancelledError:
+            # Task cancellation (server shutdown) still interrupts: the gateway
+            # is going away, so letting the turn finish is pointless.
             await self._drain_session_stream_task_on_disconnect(
                 run_id, task, interrupt_message="SSE task cancelled", shield_wait=True)
             logger.info("Session SSE task cancelled; drained live run %s", run_id)
@@ -3189,18 +3459,115 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, run_id: str, task: asyncio.Task, *, interrupt_message: str, shield_wait: bool
     ) -> None:
         """Preserve live run control refs until the executor-backed turn actually exits."""
-        agent = self._active_run_agents.get(run_id)
-        if agent is None:
-            if not task.done():
-                task.cancel()
-                with suppress(Exception):
-                    await task
-            return
-        with suppress(Exception):
-            agent.interrupt(interrupt_message)
-        if not task.done():
+        return await _session_stream.drain_session_stream_task_on_disconnect(
+            self,
+            run_id,
+            task,
+            interrupt_message=interrupt_message,
+            shield_wait=shield_wait,
+        )
+
+    async def _detach_session_stream_task_on_disconnect(
+        self,
+        run_id: str,
+        queue: "asyncio.Queue",
+    ) -> None:
+        """Detach a client-disconnected session stream without interrupting it.
+
+        Thin delegate — the drain logic lives in
+        ``gateway/platforms/api_server_session_stream.py`` (godfile gate,
+        epic #78647 / precedent #83546).
+        """
+        return await _session_stream.detach_session_stream_task_on_disconnect(self, run_id, queue)
+
+    async def _detach_session_stream_task_on_disconnect(
+        self,
+        run_id: str,
+        queue: "asyncio.Queue",
+    ) -> None:
+        """Detach a client-disconnected session stream without interrupting it.
+
+        The session endpoint always persists to state.db, so a dropped SSE
+        connection is only a dead transport, not a stop signal (ref issue
+        #15026). The agent turn runs in ``_run_and_signal`` — already a
+        ``_background_tasks`` member independent of this handler — and keeps
+        producing events into *queue*. Drain those events until the end
+        sentinel so they don't accumulate in memory for the remainder of the
+        turn. The Stop button halts a detached run via
+        ``POST /v1/runs/{run_id}/stop``.
+        """
+
+        async def _drain() -> None:
             with suppress(Exception):
-                await (asyncio.shield(task) if shield_wait else task)
+                while True:
+                    if await queue.get() is None:
+                        break
+
+        drain_task = asyncio.create_task(_drain())
+        try:
+            self._background_tasks.add(drain_task)
+        except TypeError:
+            pass
+        if hasattr(drain_task, "add_done_callback"):
+            drain_task.add_done_callback(self._background_tasks.discard)
+
+    async def _handle_session_stop(self, request: "web.Request") -> "web.Response":
+        """POST /api/sessions/{session_id}/stop — interrupt every live run on a session.
+
+        Local patch (Helm, 2026-09-14 stop incident): the PWA Stop button
+        interrupts via the run-scoped ``/v1/runs/{run_id}/stop``, but the
+        run_id lives only in a browser ref — after a page reload/navigation
+        mid-turn nobody can address the run anymore, and a second message
+        queued behind the session's single-flight turn lease returns 409
+        ``run_not_active`` from the run-scoped endpoint (the queued run has
+        no agent yet). This session-scoped fallback finds every run this
+        gateway process knows about for the session — running, queued, or
+        waiting on the turn lease — and interrupts them all.
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        session_id = request.match_info["session_id"]
+        _, err = await self._get_existing_session_or_404(session_id)
+        if err:
+            return err
+
+        stopped: list[dict[str, Any]] = []
+        # Snapshot: interrupting mutates _stopping_run_ids, not _run_statuses
+        # keys, but a run can complete concurrently and drop itself from
+        # _active_run_agents between listing and acting. Treat every entry
+        # as potentially-racing; each step re-checks before interrupting.
+        for run_id, status in list(self._run_statuses.items()):
+            if status.get("session_id") != session_id:
+                continue
+            if status.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                continue
+            agent = self._active_run_agents.get(run_id)
+            self._set_run_status(run_id, "stopping", last_event="run.stopping")
+            self._stopping_run_ids.add(run_id)
+            if agent is not None:
+                try:
+                    request_hard_interrupt(agent, "Stop requested via session stop")
+                except Exception:
+                    pass
+                _reap_disconnected_agent_processes(
+                    agent, source="api_server_session_stop"
+                )
+            stopped.append({"run_id": run_id, "status": "stopping"})
+
+        logger.info(
+            "[api_server] session stop: %s interrupted %d run(s)%s",
+            session_id,
+            len(stopped),
+            "".join(f" {s['run_id']}" for s in stopped),
+        )
+        return web.json_response(
+            {
+                "session_id": session_id,
+                "stopped": stopped,
+                "count": len(stopped),
+            }
+        )
 
     @_require_auth
     async def _handle_session_model_lock(self, request: web.Request) -> web.Response:
@@ -3666,6 +4033,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         adopt_unanswered_turn(conversation_history, user_message, agent)
                     if active_run_id:
                         self._active_run_agents[active_run_id] = agent
+                        # Local patch (Helm session-stop, 2026-09-14): a
+                        # session-scoped stop can land in the gap before this
+                        # registration (run queued/lease-waiting, agent list
+                        # still empty). It marks the run stopping; re-check
+                        # here so the interrupt is honored immediately instead
+                        # of running a full doomed turn. Mirrors the same
+                        # guard in _handle_runs' _run_and_close.
+                        if active_run_id in self._stopping_run_ids:
+                            request_hard_interrupt(
+                                agent, "Stop requested before run start"
+                            )
                     effective_task_id = session_id or str(uuid.uuid4())
                     # Process baseline for disconnect reaping (this surface bypasses TurnRunner)
                     # + shutdown-interrupt registration, once for every caller.
@@ -3711,6 +4089,26 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     result, usage = self._finish_turn_result(
                         agent, result, session_id, route=route, requested_runtime=requested_runtime,
                         route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock)
+                    # Local patch (Helm): the usage block also carries the context
+                    # gauge (_turn_usage_fields), and this turn's occupancy is
+                    # persisted onto the session row so a remote gauge can recover
+                    # it after the fact — the SSE usage event is lost whenever the
+                    # client disconnects mid-turn; this write is not. Best-effort,
+                    # never raises (gauge/runtime metadata set by the helper above
+                    # is preserved; only the token/gauge keys are refreshed here).
+                    usage.update(_turn_usage_fields(
+                        agent,
+                        messages=result.get("messages")
+                        if isinstance(result, dict)
+                        else None,
+                    ))
+                    _eff_sid = (
+                        result.get("session_id") if isinstance(result, dict) else None
+                    )
+                    self._persist_context_usage(
+                        _eff_sid if isinstance(_eff_sid, str) and _eff_sid else session_id,
+                        usage,
+                    )
                     if muted and isinstance(result, dict):
                         # Project presentation only after finishing the source outcome. Keep
                         # the agent's result, transcript, failure flags and usage intact.
